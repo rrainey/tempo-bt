@@ -46,20 +46,36 @@ say(){ echo "── $* ──"; }
 # Parse smpmgr `image state-read` -> "slot image HASH active confirmed pending" per state.
 parse(){ python3 "$HERE/dfu_state_parse.py"; }
 
+# All raw scan output is appended here so a failed lookup can report what WAS seen.
+SCANLOG="$WORK/scan.log"
+
 # One scan pass for $NAME -> address (empty if not seen). Used while polling for a swap.
-scan1(){ timeout 9 bluetoothctl --timeout 7 scan on 2>/dev/null \
+scan1(){ timeout 9 bluetoothctl --timeout 7 scan on 2>/dev/null | tee -a "$SCANLOG" \
     | grep -oE "[0-9A-F:]{17} $NAME\b" | grep -oE "^[0-9A-F:]{17}" | head -1
   bluetoothctl scan off >/dev/null 2>&1; }
 
 # Resolve $NAME to a BLE address (MAC re-randomizes per power-on, so always by name).
 resolve(){ local a i
   for i in 1 2 3 4 5 6; do
-    a=$(timeout 10 bluetoothctl --timeout 8 scan on 2>/dev/null \
+    a=$(timeout 10 bluetoothctl --timeout 8 scan on 2>/dev/null | tee -a "$SCANLOG" \
         | grep -oE "[0-9A-F:]{17} $NAME\b" | grep -oE "^[0-9A-F:]{17}" | head -1)
     [ -n "$a" ] && { echo "$a"; return 0; }
     bluetoothctl scan off >/dev/null 2>&1; sleep 1
   done
   return 1
+}
+
+# List every Tempo-BT-* device seen in this run's scans (bluetoothctl reports names both as
+# "[NEW] Device <addr> <name>" and "[CHG] Device <addr> Name: <name>").
+list_seen(){ local seen
+  seen=$(grep -aoE "[0-9A-F:]{17} (Name: )?Tempo-BT-[0-9A-Za-z]+" "$SCANLOG" 2>/dev/null \
+         | sed 's/ Name: / /' | sort -u)
+  if [ -n "$seen" ]; then
+    echo "Tempo-BT devices seen during scanning:"
+    echo "$seen" | awk '{print "  " $2 "  " $1}' | sort -u
+  else
+    echo "No Tempo-BT-* devices seen during scanning (check the adapter: bluetoothctl show)."
+  fi
 }
 
 # Retry image state-read until it returns parsed lines.
@@ -73,7 +89,7 @@ read_states(){ local out i
 }
 
 say "$NAME : resolving address"
-DEV=$(resolve) || { echo "FAIL: $NAME not found in scan"; exit 2; }
+DEV=$(resolve) || { echo "FAIL: $NAME not found in scan"; list_seen; exit 2; }
 echo "addr=$DEV"
 
 say "$NAME : baseline"
@@ -119,22 +135,42 @@ done
 # bluetoothctl scanning (which is flaky, especially with multiple BT controllers present).
 # These devices keep their BLE MAC across reboots, so the address stays valid; only if
 # direct polling never succeeds do we fall back to re-scanning by name.
+#
+# Fast detection of an ignored reset: a device that really reset is unreachable for the
+# whole swap. If it keeps answering with the OLD image and its pending flags still set,
+# with no silent gap, the reset request was lost, so re-issue it rather than waiting out
+# the full swap window. If it answers with the OLD image and NO pending flags, it rebooted
+# but MCUboot declined the swap (e.g. signature/key mismatch); more resets can't fix that.
 say "$NAME : apply (reset) + wait for swap"
 DEV2="$DEV"; RUN=""
-for reset_try in 1 2 3; do
-  smpmgr --ble "$DEV2" os reset >/dev/null 2>&1
-  echo "reset issued (try $reset_try) to $DEV2; waiting for swap (~30-45 s)…"; t=$SECONDS
+for reset_try in 1 2 3 4; do
+  smpmgr --ble "$DEV2" os reset >/dev/null 2>&1; rc=$?
+  echo "reset issued (try $reset_try, rc=$rc) to $DEV2; waiting for swap (~30-45 s)…"; t=$SECONDS
+  dark=0; stale=0; ignored=0
   while [ $((SECONDS-t)) -lt 75 ]; do
-    RUN=$(smpmgr --timeout 4 --ble "$DEV2" image state-read 2>/dev/null \
-          | python3 "$HERE/dfu_state_parse.py" | awk '$1==0&&$2==0{print $3}')
-    [ -n "$RUN" ] && echo "  t+$((SECONDS-t))s running=${RUN:0:16}…"
+    ST=$(smpmgr --timeout 4 --ble "$DEV2" image state-read 2>/dev/null | parse)
+    RUN=$(echo "$ST" | awk '$1==0&&$2==0{print $3}')
+    if [ -z "$RUN" ]; then dark=1; continue; fi
+    NPEND=$(echo "$ST" | awk '$6=="True"' | wc -l)
+    echo "  t+$((SECONDS-t))s running=${RUN:0:16}… pending=$NPEND"
     [ "$RUN" = "$TARGET" ] && break
+    if [ "$RUN" = "$OLD" ] && [ "$NPEND" -eq 0 ]; then
+      echo "FAIL: $NAME rebooted on the old image and cleared its pending flags — MCUboot" \
+           "rejected the update (signing key mismatch?). Device is still usable on the old firmware."
+      exit 10
+    fi
+    if [ "$dark" -eq 0 ]; then
+      stale=$((stale+1))
+      # Two answers in a row with no gap: the device never went down.
+      [ "$stale" -ge 2 ] && { ignored=1; echo "  reset not honored (device never went offline); retrying now"; break; }
+    fi
   done
   [ "$RUN" = "$TARGET" ] && break
+  [ "$ignored" -eq 1 ] && { sleep 1; continue; }
   echo "swap not confirmed on $DEV2; re-resolving by name in case the MAC changed…"
   A=$(resolve) && DEV2="$A"
 done
-[ "$RUN" = "$TARGET" ] || { echo "FAIL: $NAME did not apply update after 3 resets — check via SWD"; exit 9; }
+[ "$RUN" = "$TARGET" ] || { echo "FAIL: $NAME did not apply update after 4 resets — check via SWD"; list_seen; exit 9; }
 
 say "$NAME : verify"
 FINAL=$(read_states "$DEV2") || { echo "FAIL: state-read post-DFU no response"; exit 8; }
