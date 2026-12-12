@@ -15,6 +15,7 @@ A Zephyr RTOS-based flight data logging system for the nRF5340 platform, designe
 - [Usage Examples](#usage-examples)
 - [Data Format](#data-format)
 - [LED Status Indicators](#led-status-indicators)
+- [Firmware Update over BLE (OTA DFU)](#firmware-update-over-ble-ota-dfu)
 - [Troubleshooting](#troubleshooting)
 - [License](#license)
 - [Support](#support)
@@ -224,6 +225,55 @@ reset leaves the device untouched (still on the old image); a non-zero exit afte
 swap did not take — recover/inspect via SWD. Requires `smpmgr`, `bluetoothctl`, `python3`,
 `unzip`; the companion state parser is [`tools/dfu_state_parse.py`](tools/dfu_state_parse.py).
 The manual steps below are exactly what the script automates.
+
+### Fleet audit and upgrade (`tools/dfu-fleet-upgrade.py`)
+
+For updating multiple boards at once, [`tools/dfu-fleet-upgrade.py`](tools/dfu-fleet-upgrade.py)
+discovers all online `Tempo-BT-*` devices in BLE range, audits their firmware version, git
+commit, and PCB hardware variant, sequentially upgrades every board not on the target release,
+verifies each post-swap image and `settings-get` response, prints a fleet summary and
+discrepancy report, and exits.
+
+**Additional prerequisites:**
+- `smpmgr` installed with `bleak` in its Python environment (the script invokes `smpmgr`'s
+  Python interpreter to run multi-pass BLE discovery).
+- The Tempo Group-64 `smpmgr` plugin (`tempo-insights/smpmgr-extensions/plugins`), detected
+  automatically from a sibling `../tempo-insights` checkout, via the `TEMPO_SMPMGR_PLUGINS`
+  environment variable, or via `--plugin-path`.
+
+```bash
+# Audit all online devices in range without modifying any board
+tools/dfu-fleet-upgrade.py --target-version 1.8.0 --dry-run
+
+# Upgrade all online devices not running clean v1.8.0 and log output to a file
+tools/dfu-fleet-upgrade.py --target-version 1.8.0 --log-file fleet-dfu.log
+
+# Upgrade only specific units using an explicit DFU package
+tools/dfu-fleet-upgrade.py --only 0001,0007 --package releases/v1.8.0/dfu_application.zip
+```
+
+**Options:**
+
+| Flag | Default | Description |
+|---|---|---|
+| `--target-version VER` | contents of `app.version` | Required firmware version string (e.g. `1.8.0`). |
+| `--package PATH` | `releases/v<VER>/dfu_application.zip` (fallback `build/dfu_application.zip`) | Dual-core DFU zip package to flash. |
+| `--expected-pcb-variant HEX` | `0x02` | Expected NVM PCB variant; any mismatch is flagged in the discrepancy report. |
+| `--plugin-path PATH` | `$TEMPO_SMPMGR_PLUGINS` or sibling `tempo-insights` plugin dir | Path to the Tempo `smpmgr` plugin directory. |
+| `--only LIST` | *(all detected)* | Comma-separated 4-character device suffixes to include (e.g. `0001,0002`). |
+| `--allow-dirty` | `false` | Treat a matching version with a `-dirty` git commit as up to date. |
+| `--dry-run` | `false` | Scan and audit only; do not upload images or reset devices. |
+| `--scan-seconds N` / `--scan-passes N` | `8` / `2` | BLE scan duration per pass and number of discovery passes. |
+| `--log-file PATH` | *(none)* | Append live timestamped progress and final summary to `PATH` while still printing to stdout. |
+
+**Discrepancies reported:**
+- `PCB Variant` differs from `--expected-pcb-variant` (or cannot be parsed)
+- Unprovisioned BLE name (`Tempo-BT` without `-NNNN` suffix) or NVM name mismatch
+- Device unreachable via `tempo settings-get`, DFU failure, or post-DFU version mismatch
+
+**Exit codes:** `0` if every detected device is up to date or upgraded cleanly (even if PCB
+variant discrepancies were reported); `1` if no devices were detected or any device failed
+audit/DFU/verification; `2` on invalid CLI arguments or missing DFU package.
 
 ### Procedure (manual)
 
