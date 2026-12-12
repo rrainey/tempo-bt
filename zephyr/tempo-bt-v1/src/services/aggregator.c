@@ -321,11 +321,11 @@ static void imu_output_handler(struct k_work *work)
         }
     }
 
-    /* Output calibrated magnetometer data in uT */
+    /* Output cached calibrated magnetometer data in uT (avoids concurrent I2C read) */
 #if CONFIG_USE_MAG_IN_ORIENTATION
     if (config.enable_magnetometer && mag_is_ready()) {
         mag_sample_t mag;
-        if (mag_read(&mag) == 0) {
+        if (orientation_get_latest_mag(&mag) == 0) {
             /* Convert Gauss to uT (1 G = 100 uT) */
             len = log_format_sentence(line, sizeof(line),
                                       "$PMAG,%u,%.2f,%.2f,%.2f",
@@ -421,9 +421,9 @@ int aggregator_init(void)
         .gain = 0.5f,                    /* Fusion AHRS gain */
         .sample_period = 0.005f,         /* 200Hz */
         .use_magnetometer = (app_settings_get_mag_mode() > 0),
-        .acceleration_rejection = 10.0f,  /* 10 m/s² */
-        .magnetic_rejection = 10.0f,
-        .recovery_trigger_period = 5.0f
+        .acceleration_rejection = 10.0f, /* 10 degrees */
+        .magnetic_rejection = 10.0f,     /* 10 degrees */
+        .recovery_trigger_period = 5.0f  /* 5 seconds (1000 samples @ 200Hz) */
     };
 
     int ret = orientation_init(&orient_cfg);
@@ -480,7 +480,9 @@ int aggregator_start(void)
     running = true;
 
     /* Note: Orientation service is started at boot and runs continuously.
-     * We just query it here - no need to start/stop it with logging. */
+     * Freeze gyro bias adaptation once flight logging starts so slow
+     * coordinated aircraft turns cannot corrupt the ground-learned offset. */
+    orientation_set_bias_tracking(false);
 
     /* Start output work items */
     k_work_schedule(&imu_output_work, K_MSEC(IMU_OUTPUT_PERIOD_MS));
@@ -513,7 +515,8 @@ int aggregator_stop(void)
     k_work_cancel_delayable(&env_output_work);
 
     /* Note: Orientation service keeps running - we don't stop it here.
-     * It maintains continuous orientation tracking across logging sessions. */
+     * Re-enable ground gyro bias adaptation now that the flight session ended. */
+    orientation_set_bias_tracking(true);
 
     /* Wait for thread to exit */
     if (aggregator_tid) {

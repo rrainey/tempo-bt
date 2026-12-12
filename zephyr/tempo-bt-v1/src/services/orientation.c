@@ -3,7 +3,7 @@
  *
  * Tempo-BT V1 - Orientation Tracking Service Implementation
  *
- * Polls IMU FIFO and feeds samples to Fusion AHRS for quaternion output.
+ * Polls IMU FIFO and feeds samples to Fusion AHRS + FusionBias for quaternion output.
  */
 
 #include <zephyr/kernel.h>
@@ -25,6 +25,7 @@ LOG_MODULE_REGISTER(orientation, LOG_LEVEL_INF);
 #define FIFO_POLL_PERIOD_MS     20      /* Poll at 50Hz */
 #define MAX_SAMPLES_PER_POLL    16      /* Max samples to read per poll */
 #define IMU_ODR_HZ              200     /* Expected IMU sample rate */
+#define MAG_POLL_DIVIDER        2       /* Read mag every 2nd poll (~25Hz) */
 
 /* Thread configuration */
 #define ORIENTATION_STACK_SIZE  2048
@@ -33,6 +34,8 @@ LOG_MODULE_REGISTER(orientation, LOG_LEVEL_INF);
 /* Module state */
 static struct {
     FusionAhrs ahrs;
+    FusionBias bias;
+    bool bias_tracking_enabled;     /* Adapt gyro bias on ground; freeze in flight */
     orientation_config_t config;
     bool initialized;
     bool running;
@@ -40,6 +43,11 @@ static struct {
     uint32_t sample_count;
     uint32_t poll_count;
     imu_sample_t latest_imu;        /* Most recent raw IMU sample for $PIMU output */
+#if CONFIG_USE_MAG_IN_ORIENTATION
+    mag_sample_t latest_mag;        /* Cached calibrated mag reading for $PMAG output */
+    FusionVector latest_mag_fusion; /* Latest mag rotated to IMU frame for AHRS */
+    bool have_mag_sample;
+#endif
     struct k_mutex lock;
 } state;
 
@@ -56,13 +64,50 @@ static const orientation_config_t default_config = {
     .gain = 0.5f,                    /* Fusion gain */
     .sample_period = 1.0f / IMU_ODR_HZ,
     .use_magnetometer = false,
-    .acceleration_rejection = 10.0f,
-    .magnetic_rejection = 10.0f,
-    .recovery_trigger_period = 5.0f
+    .acceleration_rejection = 10.0f, /* degrees */
+    .magnetic_rejection = 10.0f,     /* degrees */
+    .recovery_trigger_period = 5.0f  /* seconds */
 };
 
 /*
- * Process a single IMU sample through Fusion AHRS
+ * Build FusionAhrsSettings from orientation_config_t + active IMU hardware config.
+ * Converts recovery_trigger_period from seconds to sample count, and synchronizes
+ * gyroscopeRange with the actual ICM-42688 full-scale setting.
+ */
+static FusionAhrsSettings build_ahrs_settings(const orientation_config_t *cfg)
+{
+    float sample_period = (cfg->sample_period > 0.0f)
+        ? cfg->sample_period
+        : (1.0f / (float)IMU_ODR_HZ);
+
+    unsigned int recovery_samples = 0;
+    if (cfg->recovery_trigger_period > 0.0f) {
+        recovery_samples = (unsigned int)roundf(cfg->recovery_trigger_period / sample_period);
+        if (recovery_samples == 0) {
+            recovery_samples = 1;
+        }
+    }
+
+    float gyro_range_dps = 2000.0f;
+    imu_config_t imu_cfg;
+    if (imu_get_config(&imu_cfg) == 0 && imu_cfg.gyro_range_dps > 0) {
+        gyro_range_dps = (float)imu_cfg.gyro_range_dps;
+    }
+
+    FusionAhrsSettings settings = {
+        .convention = FusionConventionNed,  /* North-East-Down (aviation standard) */
+        .gain = cfg->gain,
+        .gyroscopeRange = gyro_range_dps,
+        .accelerationRejection = cfg->acceleration_rejection,
+        .magneticRejection = cfg->magnetic_rejection,
+        .recoveryTriggerPeriod = recovery_samples
+    };
+
+    return settings;
+}
+
+/*
+ * Process a single IMU sample through FusionBias + Fusion AHRS
  */
 static void process_sample(const imu_sample_t *sample)
 {
@@ -95,6 +140,17 @@ static void process_sample(const imu_sample_t *sample)
         }
     };
 
+    /* Apply gyroscope zero-rate bias compensation.
+     * On the ground (bias_tracking_enabled == true), FusionBias adapts whenever
+     * the device is stationary (< 3 dps for 5 s). In flight, adaptation is
+     * frozen so slow coordinated aircraft turns cannot corrupt the offset.
+     */
+    if (state.bias_tracking_enabled) {
+        gyroscope = FusionBiasUpdate(&state.bias, gyroscope);
+    } else {
+        gyroscope = FusionVectorSubtract(gyroscope, state.bias.gyroscopeOffset);
+    }
+
     FusionVector accelerometer = {
         .axis = {
             .x = sample->accel_x / 9.80665f,
@@ -103,18 +159,11 @@ static void process_sample(const imu_sample_t *sample)
         }
     };
 
-    /* Update AHRS algorithm */
+    /* Update AHRS algorithm using cached magnetometer sample (when enabled) */
 #if CONFIG_USE_MAG_IN_ORIENTATION
-    if (state.config.use_magnetometer && mag_is_ready()) {
-        FusionVector magnetometer;
-        if (mag_read_fusion(&magnetometer) == 0) {
-            FusionAhrsUpdate(&state.ahrs, gyroscope, accelerometer,
-                             magnetometer, delta_time);
-        } else {
-            /* Magnetometer read failed, fall back to IMU-only */
-            FusionAhrsUpdateNoMagnetometer(&state.ahrs, gyroscope,
-                                           accelerometer, delta_time);
-        }
+    if (state.config.use_magnetometer && state.have_mag_sample) {
+        FusionAhrsUpdate(&state.ahrs, gyroscope, accelerometer,
+                         state.latest_mag_fusion, delta_time);
     } else {
         FusionAhrsUpdateNoMagnetometer(&state.ahrs, gyroscope,
                                        accelerometer, delta_time);
@@ -123,6 +172,7 @@ static void process_sample(const imu_sample_t *sample)
     FusionAhrsUpdateNoMagnetometer(&state.ahrs, gyroscope, accelerometer, delta_time);
 #endif
 
+    /* Preserve raw uncompensated IMU reading for $PIMU log output */
     state.latest_imu = *sample;
     state.sample_count++;
 }
@@ -145,7 +195,44 @@ static void orientation_thread_fn(void *p1, void *p2, void *p3)
         return;
     }
 
+    /* Refresh AHRS settings once IMU is active so gyroscopeRange matches HW */
+    k_mutex_lock(&state.lock, K_FOREVER);
+    FusionAhrsSettings ahrs_settings = build_ahrs_settings(&state.config);
+    FusionAhrsSetSettings(&state.ahrs, &ahrs_settings);
+    k_mutex_unlock(&state.lock);
+
+    LOG_INF("AHRS active: gain=%.2f, gyroRange=%.0f dps, accelRej=%.1f deg, recovery=%u samples",
+            (double)ahrs_settings.gain,
+            (double)ahrs_settings.gyroscopeRange,
+            (double)ahrs_settings.accelerationRejection,
+            ahrs_settings.recoveryTriggerPeriod);
+
     while (state.running) {
+#if CONFIG_USE_MAG_IN_ORIENTATION
+        /* Poll magnetometer at ~25Hz outside state.lock so I2C never blocks
+         * aggregator workqueue reads or stalls the 200Hz per-sample loop. */
+        if (state.config.use_magnetometer && mag_is_ready() &&
+            (state.poll_count % MAG_POLL_DIVIDER == 0)) {
+            mag_sample_t mag;
+            if (mag_read(&mag) == 0) {
+                /* Rotate MMC5983MA frame to ICM-42688-V frame:
+                 *   IMU +X = MAG -Y, IMU +Y = MAG +X, IMU +Z = MAG -Z */
+                FusionVector mag_fusion = {
+                    .axis = {
+                        .x = -mag.norm_y,
+                        .y =  mag.norm_x,
+                        .z = -mag.norm_z
+                    }
+                };
+                k_mutex_lock(&state.lock, K_FOREVER);
+                state.latest_mag = mag;
+                state.latest_mag_fusion = mag_fusion;
+                state.have_mag_sample = true;
+                k_mutex_unlock(&state.lock);
+            }
+        }
+#endif
+
         /* Read available samples from FIFO */
         int count = imu_fifo_read(sample_buf, MAX_SAMPLES_PER_POLL);
 
@@ -209,19 +296,18 @@ int orientation_init(const orientation_config_t *config)
         state.config = default_config;
     }
 
-    /* Initialize Fusion AHRS */
+    /* Initialize Fusion AHRS and run-time gyro bias estimator */
     FusionAhrsInitialise(&state.ahrs);
+    unsigned int sample_rate_hz = (state.config.sample_period > 0.0f)
+        ? (unsigned int)roundf(1.0f / state.config.sample_period)
+        : IMU_ODR_HZ;
+    if (sample_rate_hz == 0) {
+        sample_rate_hz = IMU_ODR_HZ;
+    }
+    FusionBiasInitialise(&state.bias, sample_rate_hz);
+    state.bias_tracking_enabled = true;
 
-    /* Configure AHRS settings */
-    FusionAhrsSettings ahrs_settings = {
-        .convention = FusionConventionNed,  /* North-East-Down (aviation standard) */
-        .gain = state.config.gain,
-        .gyroscopeRange = 2000.0f,  /* ICM-42688 configured to ±2000 dps */
-        .accelerationRejection = state.config.acceleration_rejection,
-        .magneticRejection = state.config.magnetic_rejection,
-        .recoveryTriggerPeriod = (unsigned int)state.config.recovery_trigger_period
-    };
-
+    FusionAhrsSettings ahrs_settings = build_ahrs_settings(&state.config);
     FusionAhrsSetSettings(&state.ahrs, &ahrs_settings);
 
     state.initialized = true;
@@ -229,11 +315,16 @@ int orientation_init(const orientation_config_t *config)
     state.last_sample_us = 0;
     state.sample_count = 0;
     state.poll_count = 0;
+#if CONFIG_USE_MAG_IN_ORIENTATION
+    state.have_mag_sample = false;
+#endif
 
     k_mutex_unlock(&state.lock);
 
-    LOG_INF("Orientation service initialized (gain=%.2f)",
-            (double)state.config.gain);
+    LOG_INF("Orientation service initialized (gain=%.2f, recovery=%u samples, gyroRange=%.0f dps)",
+            (double)state.config.gain,
+            ahrs_settings.recoveryTriggerPeriod,
+            (double)ahrs_settings.gyroscopeRange);
 
     return 0;
 }
@@ -348,6 +439,65 @@ int orientation_get_latest_imu(imu_sample_t *sample)
     return 0;
 }
 
+#if CONFIG_USE_MAG_IN_ORIENTATION
+int orientation_get_latest_mag(mag_sample_t *sample)
+{
+    if (!sample) {
+        return -EINVAL;
+    }
+
+    if (!state.initialized) {
+        return -ENODEV;
+    }
+
+    k_mutex_lock(&state.lock, K_FOREVER);
+    if (!state.have_mag_sample) {
+        k_mutex_unlock(&state.lock);
+        return -EAGAIN;
+    }
+    *sample = state.latest_mag;
+    k_mutex_unlock(&state.lock);
+
+    return 0;
+}
+#endif
+
+int orientation_set_bias_tracking(bool enabled)
+{
+    if (!state.initialized) {
+        return -ENODEV;
+    }
+
+    k_mutex_lock(&state.lock, K_FOREVER);
+    state.bias_tracking_enabled = enabled;
+    state.bias.timer = 0;
+    FusionVector offset = state.bias.gyroscopeOffset;
+    k_mutex_unlock(&state.lock);
+
+    LOG_INF("Gyro bias tracking %s (offset=[%.3f, %.3f, %.3f] dps)",
+            enabled ? "enabled" : "frozen",
+            (double)offset.axis.x,
+            (double)offset.axis.y,
+            (double)offset.axis.z);
+
+    return 0;
+}
+
+int orientation_get_gyro_bias(float *bx_dps, float *by_dps, float *bz_dps)
+{
+    if (!state.initialized) {
+        return -ENODEV;
+    }
+
+    k_mutex_lock(&state.lock, K_FOREVER);
+    if (bx_dps) *bx_dps = state.bias.gyroscopeOffset.axis.x;
+    if (by_dps) *by_dps = state.bias.gyroscopeOffset.axis.y;
+    if (bz_dps) *bz_dps = state.bias.gyroscopeOffset.axis.z;
+    k_mutex_unlock(&state.lock);
+
+    return 0;
+}
+
 int orientation_reset(void)
 {
     if (!state.initialized) {
@@ -433,21 +583,15 @@ int orientation_set_config(const orientation_config_t *config)
 
     state.config = *config;
 
-    /* Update AHRS settings */
-    FusionAhrsSettings ahrs_settings = {
-        .convention = FusionConventionNed,  /* North-East-Down (aviation standard) */
-        .gain = config->gain,
-        .gyroscopeRange = 2000.0f,  /* ICM-42688 configured to ±2000 dps */
-        .accelerationRejection = config->acceleration_rejection,
-        .magneticRejection = config->magnetic_rejection,
-        .recoveryTriggerPeriod = (unsigned int)config->recovery_trigger_period
-    };
-
+    FusionAhrsSettings ahrs_settings = build_ahrs_settings(config);
     FusionAhrsSetSettings(&state.ahrs, &ahrs_settings);
 
     k_mutex_unlock(&state.lock);
 
-    LOG_INF("Orientation config updated (gain=%.2f)", (double)config->gain);
+    LOG_INF("Orientation config updated (gain=%.2f, recovery=%u samples, gyroRange=%.0f dps)",
+            (double)config->gain,
+            ahrs_settings.recoveryTriggerPeriod,
+            (double)ahrs_settings.gyroscopeRange);
 
     return 0;
 }

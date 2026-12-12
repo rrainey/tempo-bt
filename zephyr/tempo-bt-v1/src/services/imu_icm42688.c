@@ -94,7 +94,7 @@ static bool fifo_running = false;
 static imu_config_t current_config = {
     .odr_hz = 200,
     .accel_range_g = 8,
-    .gyro_range_dps = 500
+    .gyro_range_dps = 2000
 };
 
 /* Filtered acceleration magnitude state

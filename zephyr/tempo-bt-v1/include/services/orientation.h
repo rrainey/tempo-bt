@@ -17,6 +17,9 @@
 #include <stdbool.h>
 
 #include "services/imu.h"
+#if CONFIG_USE_MAG_IN_ORIENTATION
+#include "services/mag.h"
+#endif
 
 /* Orientation quaternion structure */
 typedef struct {
@@ -44,13 +47,13 @@ typedef struct {
     /* Enable magnetometer integration (false for V1) */
     bool use_magnetometer;
 
-    /* Acceleration rejection threshold (m/s²) */
+    /* Acceleration rejection threshold (degrees) */
     float acceleration_rejection;
 
-    /* Magnetic rejection threshold (uT) */
+    /* Magnetic rejection threshold (degrees) */
     float magnetic_rejection;
 
-    /* Recovery trigger period (seconds) */
+    /* Recovery trigger period (seconds; converted to samples internally) */
     float recovery_trigger_period;
 } orientation_config_t;
 
@@ -108,6 +111,42 @@ int orientation_get_euler(orientation_euler_t *euler);
  * @return 0 on success, negative error code on failure
  */
 int orientation_get_latest_imu(imu_sample_t *sample);
+
+#if CONFIG_USE_MAG_IN_ORIENTATION
+/**
+ * @brief Get the most recent cached magnetometer sample
+ *
+ * Returns the latest magnetometer reading captured by the orientation thread
+ * (avoids concurrent I2C access from the aggregator workqueue).
+ *
+ * @param sample Output magnetometer sample structure
+ * @return 0 on success, -EAGAIN if no sample captured yet, negative error code on failure
+ */
+int orientation_get_latest_mag(mag_sample_t *sample);
+#endif
+
+/**
+ * @brief Enable or freeze run-time gyroscope bias adaptation (FusionBias)
+ *
+ * When enabled (ground / IDLE / ARMED), stationary periods (< 3 dps for 5 s)
+ * update the learned zero-rate offset. When disabled (LOGGING / JUMPED), the
+ * learned offset continues to be subtracted from every gyro sample but is
+ * frozen so slow coordinated aircraft turns cannot corrupt it.
+ *
+ * @param enabled true to adapt on stationary periods, false to freeze offset
+ * @return 0 on success, negative error code on failure
+ */
+int orientation_set_bias_tracking(bool enabled);
+
+/**
+ * @brief Get the current learned gyroscope bias estimate (deg/s)
+ *
+ * @param bx_dps Output X-axis bias in deg/s (may be NULL)
+ * @param by_dps Output Y-axis bias in deg/s (may be NULL)
+ * @param bz_dps Output Z-axis bias in deg/s (may be NULL)
+ * @return 0 on success, negative error code on failure
+ */
+int orientation_get_gyro_bias(float *bx_dps, float *by_dps, float *bz_dps);
 
 /**
  * @brief Reset orientation to identity
