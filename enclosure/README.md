@@ -16,6 +16,11 @@ For other printers, here's what that amounts to:
 
 ## Assembly
 
+> [!WARNING]
+> Check U8 before connecting the [SparkFun PRT-13854](https://www.sparkfun.com/lithium-ion-battery-850mah.html). The [battery specification, section 3.4](https://cdn.sparkfun.com/datasheets/Prototyping/850mah-en-1.0ver.pdf#page=4) limits charging to 4.20 V.
+> Earlier parts lists specified `MCP73831T-4ADI/OT` (4.40 V, marked `KHxx`). **Do not charge this battery with that part.**
+> The revised parts lists specify `MCP73831T-2ACI/OT` (4.20 V, marked `KDxx`). If the fitted part is unclear, verify it against the [Microchip package markings](https://ww1.microchip.com/downloads/en/DeviceDoc/MCP73831-Family-Data-Sheet-DS20001984H.pdf#page=19) and assembly records before use.
+
 Two M2.5 brass inserts must be installed in the bottom half of the enclosure. M2.5 x 6 screws secure the PCB to the bottom enclosure.
 
 | Quantity | Part Name | MFR Part Number | 

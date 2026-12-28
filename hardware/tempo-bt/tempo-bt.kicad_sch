@@ -52958,7 +52958,7 @@
 		)
 		(uuid "836493d7-4e82-4cca-9241-00e26c200d49")
 	)
-	(text "850mAH LiPoly Battery\n3.7V 170mA discharge rate\nLP303035 or equivalent"
+	(text "SparkFun PRT-13854\n3.7 V, 850 mAh LiPo\n4.20 V charge limit"
 		(exclude_from_sim no)
 		(at 6.35 158.75 0)
 		(effects
@@ -64496,7 +64496,7 @@
 				(hide yes)
 			)
 		)
-		(property "MPN" "MCP73831T-4ADI/OT"
+		(property "MPN" "MCP73831T-2ACI/OT"
 			(at 516.89 39.37 0)
 			(effects
 				(font

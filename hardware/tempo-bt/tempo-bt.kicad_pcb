@@ -16231,7 +16231,7 @@
 				)
 			)
 		)
-		(property "MPN" "MCP73831T-4ADI/OT"
+		(property "MPN" "MCP73831T-2ACI/OT"
 			(at 280.249 208.95 0)
 			(layer "F.Fab")
 			(hide yes)
